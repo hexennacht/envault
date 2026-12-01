@@ -93,6 +93,7 @@ fn parse_type(type_str: &str) -> Result<SchemaType> {
         "string" => Ok(SchemaType::String),
         "port" => Ok(SchemaType::Port),
         "url" => Ok(SchemaType::Url),
+        "jdbc" => Ok(SchemaType::Jdbc),
         "bool" => Ok(SchemaType::Bool),
         "integer" => Ok(SchemaType::Integer),
         s if s.starts_with("enum(") && s.ends_with(')') => {
@@ -364,6 +365,9 @@ mod tests {
         # @type=url
         T_URL=https://example.com
 
+        # @type=jdbc
+        T_JDBC=jdbc:postgresql://localhost:5432/db
+
         # @type=bool
         T_BOOL=true
 
@@ -380,15 +384,16 @@ mod tests {
         T_ENUM_QUOTED=alpha
         "#;
         let entries = parse_schema_str(content).unwrap();
-        assert_eq!(entries.len(), 8);
+        assert_eq!(entries.len(), 9);
 
         assert_eq!(entries[0].schema_type, SchemaType::String);
         assert_eq!(entries[1].schema_type, SchemaType::Port);
         assert_eq!(entries[2].schema_type, SchemaType::Url);
-        assert_eq!(entries[3].schema_type, SchemaType::Bool);
-        assert_eq!(entries[4].schema_type, SchemaType::Integer);
+        assert_eq!(entries[3].schema_type, SchemaType::Jdbc);
+        assert_eq!(entries[4].schema_type, SchemaType::Bool);
+        assert_eq!(entries[5].schema_type, SchemaType::Integer);
         assert_eq!(
-            entries[5].schema_type,
+            entries[6].schema_type,
             SchemaType::Enum(vec![
                 "dev".to_string(),
                 "test".to_string(),
@@ -396,7 +401,7 @@ mod tests {
             ])
         );
         assert_eq!(
-            entries[6].schema_type,
+            entries[7].schema_type,
             SchemaType::Enum(vec![
                 "foo".to_string(),
                 "bar".to_string(),
@@ -404,9 +409,44 @@ mod tests {
             ])
         );
         assert_eq!(
-            entries[7].schema_type,
+            entries[8].schema_type,
             SchemaType::Enum(vec!["alpha".to_string(), "beta".to_string()])
         );
+    }
+
+    #[test]
+    fn test_parse_jdbc_type() {
+        let content = r#"
+        # @required @type=jdbc
+        SPRING_DATASOURCE_URL=jdbc:postgresql://localhost:5432/mydb
+
+        # @type=jdbc
+        H2_URL=jdbc:h2:mem:test
+        "#;
+        let entries = parse_schema_str(content).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].key, "SPRING_DATASOURCE_URL");
+        assert!(entries[0].required);
+        assert_eq!(entries[0].schema_type, SchemaType::Jdbc);
+        assert_eq!(
+            entries[0].default_value,
+            Some("jdbc:postgresql://localhost:5432/mydb".to_string())
+        );
+        assert_eq!(entries[1].key, "H2_URL");
+        assert_eq!(entries[1].schema_type, SchemaType::Jdbc);
+        assert_eq!(
+            entries[1].default_value,
+            Some("jdbc:h2:mem:test".to_string())
+        );
+    }
+
+    #[test]
+    fn test_jdbc_type_round_trip_str() {
+        assert_eq!(SchemaType::Jdbc.as_str(), "jdbc");
+        assert_eq!(SchemaType::Jdbc.to_string(), "jdbc");
+        let content = "# @type=jdbc\nKEY=\n";
+        let entries = parse_schema_str(content).unwrap();
+        assert_eq!(entries[0].schema_type.as_str(), "jdbc");
     }
 
     #[test]

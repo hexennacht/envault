@@ -10,13 +10,82 @@ pub mod kdf;
 pub mod keychain;
 
 // Re-exports of key structs and functions
-pub use audit::{get_audit_log, record_audit, record_audit_at, AuditAction, AuditEntry};
-pub use crypto::{decrypt, decrypt_payload, encrypt, encrypt_payload, EncryptedPayload};
+pub use audit::{AuditAction, AuditEntry, get_audit_log, record_audit, record_audit_at};
+pub use crypto::{EncryptedPayload, decrypt, decrypt_payload, encrypt, encrypt_payload};
 pub use db::{
-    default_db_path, get_vault_salt, init_db, open_db, open_in_memory, set_vault_salt, Secret,
+    Secret, default_db_path, get_any_secret_blob, get_project_key_check, get_vault_salt, init_db,
+    open_db, open_in_memory, set_project_key_check, set_vault_salt,
 };
 pub use kdf::{derive_key, generate_salt};
-pub use keychain::{clear_fallback_keychain, delete_key, load_key, store_key};
+pub use keychain::{
+    clear_fallback_keychain, delete_key, delete_key_for_account, load_key, load_key_for_account,
+    salt_scoped_account, store_key, store_key_for_account,
+};
+
+const KEY_CHECK_PLAINTEXT: &str = "envault-key-check-v1";
+
+fn read_salt_32(conn: &rusqlite::Connection) -> anyhow::Result<Option<[u8; 32]>> {
+    match db::get_vault_salt(conn)? {
+        Some(s) => {
+            if s.len() != 32 {
+                anyhow::bail!(
+                    "invalid salt length in vault_meta: expected 32 bytes, got {}",
+                    s.len()
+                );
+            }
+            let mut salt_arr = [0u8; 32];
+            salt_arr.copy_from_slice(&s);
+            Ok(Some(salt_arr))
+        }
+        None => Ok(None),
+    }
+}
+
+/// Verifies `key` for `project` against `project_meta` (or lazily migrates an existing project
+/// by decrypting one stored secret). If the project has neither a check blob nor any secrets and
+/// `allow_init` is true, creates and persists the check blob.
+fn verify_or_init_project_key(
+    conn: &rusqlite::Connection,
+    project: &str,
+    key: &[u8; 32],
+    allow_init: bool,
+) -> anyhow::Result<bool> {
+    if let Some(check_blob) = db::get_project_key_check(conn, project)? {
+        return Ok(crypto::decrypt(key, &check_blob)
+            .map(|plain| plain == KEY_CHECK_PLAINTEXT)
+            .unwrap_or(false));
+    }
+
+    if let Some(sample_blob) = db::get_any_secret_blob(conn, project)? {
+        if crypto::decrypt(key, &sample_blob).is_ok() {
+            let check_blob = crypto::encrypt(key, KEY_CHECK_PLAINTEXT)?;
+            db::set_project_key_check(conn, project, &check_blob)?;
+            return Ok(true);
+        }
+        return Ok(false);
+    }
+
+    if allow_init {
+        let check_blob = crypto::encrypt(key, KEY_CHECK_PLAINTEXT)?;
+        db::set_project_key_check(conn, project, &check_blob)?;
+        return Ok(true);
+    }
+
+    Ok(false)
+}
+
+/// Clears any cached keychain entry (salt-scoped and legacy) for `project`.
+pub fn lock_project(db_path: &Path, project: &str) -> anyhow::Result<()> {
+    keychain::delete_key(project)?;
+    if db_path.exists() {
+        let conn = db::open_db(db_path)?;
+        if let Some(salt) = read_salt_32(&conn)? {
+            let account = keychain::salt_scoped_account(project, &salt);
+            keychain::delete_key_for_account(&account)?;
+        }
+    }
+    Ok(())
+}
 
 /// High-level client for managing encrypted project secrets in a SQLite vault.
 pub struct VaultClient {
@@ -39,7 +108,7 @@ impl std::fmt::Debug for VaultClient {
 impl VaultClient {
     /// Open a SQLite database at `db_path`, initialize schemas, ensure master salt exists,
     /// and resolve the 32-byte encryption key from the keychain or by deriving it from `password`.
-    /// If a cached key exists in keychain, `password` may be `None`.
+    /// Key verification runs before caching in the keychain so an invalid password never poisons it.
     pub fn open<'a>(
         db_path: &Path,
         project: &str,
@@ -48,19 +117,8 @@ impl VaultClient {
     ) -> anyhow::Result<Self> {
         let conn = db::open_db(db_path)?;
 
-        // Check vault_meta for salt. If not present, generate salt and store it with created_at.
-        let salt = match db::get_vault_salt(&conn)? {
-            Some(s) => {
-                if s.len() != 32 {
-                    anyhow::bail!(
-                        "invalid salt length in vault_meta: expected 32 bytes, got {}",
-                        s.len()
-                    );
-                }
-                let mut salt_arr = [0u8; 32];
-                salt_arr.copy_from_slice(&s);
-                salt_arr
-            }
+        let salt = match read_salt_32(&conn)? {
+            Some(salt_arr) => salt_arr,
             None => {
                 let salt_arr = kdf::generate_salt();
                 db::set_vault_salt(&conn, &salt_arr)?;
@@ -68,39 +126,53 @@ impl VaultClient {
             }
         };
 
+        let account = keychain::salt_scoped_account(project, &salt);
         let password_opt = password.into();
 
-        // Try loading cached key from keychain. If not present, derive key from password and salt
-        // using kdf::derive_key, and attempt to cache it in keychain.
-        let key = match keychain::load_key(project)? {
-            Some(k) => k,
-            None => {
-                let pwd = match password_opt {
-                    Some(p) if !p.is_empty() => p,
-                    _ => anyhow::bail!("master password required to unlock vault for project '{project}'"),
-                };
-                let derived = kdf::derive_key(pwd, &salt)?;
-                let _ = keychain::store_key(project, &derived);
-                derived
+        // Check salt-scoped keychain entry first; verify before trusting.
+        if let Some(cached) = keychain::load_key_for_account(&account, project)? {
+            if verify_or_init_project_key(&conn, project, &cached, false)? {
+                return Self::from_connection(conn, project, scope, cached);
             }
+            let _ = keychain::delete_key_for_account(&account);
+        }
+
+        let pwd = match password_opt {
+            Some(p) if !p.is_empty() => p,
+            _ => anyhow::bail!("master password required to unlock vault for project '{project}'"),
         };
 
-        Self::from_connection(conn, project, scope, key)
+        let derived = kdf::derive_key(pwd, &salt)?;
+        if !verify_or_init_project_key(&conn, project, &derived, true)? {
+            anyhow::bail!("invalid master password for project '{project}'");
+        }
+        let _ = keychain::store_key_for_account(&account, &derived);
+
+        Self::from_connection(conn, project, scope, derived)
     }
 
-    /// Open a VaultClient using an existing cached key from keychain if available.
-    /// Returns `Ok(Some(client))` if cached key exists, or `Ok(None)` otherwise.
+    /// Open a VaultClient using an existing verified cached key from keychain if available.
+    /// Returns `Ok(Some(client))` if a valid cached key exists, or `Ok(None)` otherwise.
     pub fn open_with_cached_key(
         db_path: &Path,
         project: &str,
         scope: &str,
     ) -> anyhow::Result<Option<Self>> {
-        if let Some(key) = keychain::load_key(project)? {
-            let conn = db::open_db(db_path)?;
-            Ok(Some(Self::from_connection(conn, project, scope, key)?))
-        } else {
-            Ok(None)
+        if !db_path.exists() {
+            return Ok(None);
         }
+        let conn = db::open_db(db_path)?;
+        let Some(salt) = read_salt_32(&conn)? else {
+            return Ok(None);
+        };
+        let account = keychain::salt_scoped_account(project, &salt);
+        if let Some(key) = keychain::load_key_for_account(&account, project)? {
+            if verify_or_init_project_key(&conn, project, &key, false)? {
+                return Ok(Some(Self::from_connection(conn, project, scope, key)?));
+            }
+            let _ = keychain::delete_key_for_account(&account);
+        }
+        Ok(None)
     }
 
     /// Construct a VaultClient from an existing rusqlite connection and encryption key.
@@ -169,8 +241,14 @@ impl VaultClient {
             )
             .with_context(|| format!("failed to persist secret for key '{key}' in database"))?;
 
-        audit::record_audit(&self.conn, &self.project, &self.scope, key, AuditAction::Write)
-            .with_context(|| format!("failed to record write audit log for key '{key}'"))?;
+        audit::record_audit(
+            &self.conn,
+            &self.project,
+            &self.scope,
+            key,
+            AuditAction::Write,
+        )
+        .with_context(|| format!("failed to record write audit log for key '{key}'"))?;
 
         Ok(())
     }
@@ -195,8 +273,14 @@ impl VaultClient {
             let decrypted = crypto::decrypt(&self.key, &value_blob)
                 .with_context(|| format!("failed to decrypt secret for key '{key}'"))?;
 
-            audit::record_audit(&self.conn, &self.project, &self.scope, key, AuditAction::Read)
-                .with_context(|| format!("failed to record read audit log for key '{key}'"))?;
+            audit::record_audit(
+                &self.conn,
+                &self.project,
+                &self.scope,
+                key,
+                AuditAction::Read,
+            )
+            .with_context(|| format!("failed to record read audit log for key '{key}'"))?;
 
             Ok(Some(decrypted))
         } else {
@@ -208,9 +292,7 @@ impl VaultClient {
     pub fn list(&self) -> anyhow::Result<Vec<String>> {
         let mut stmt = self
             .conn
-            .prepare(
-                "SELECT key FROM secrets WHERE project = ?1 AND scope = ?2 ORDER BY key ASC",
-            )
+            .prepare("SELECT key FROM secrets WHERE project = ?1 AND scope = ?2 ORDER BY key ASC")
             .context("failed to prepare list secrets query")?;
 
         let keys = stmt
@@ -235,8 +317,14 @@ impl VaultClient {
             .with_context(|| format!("failed to delete secret for key '{key}'"))?;
 
         if rows_affected > 0 {
-            audit::record_audit(&self.conn, &self.project, &self.scope, key, AuditAction::Delete)
-                .with_context(|| format!("failed to record delete audit log for key '{key}'"))?;
+            audit::record_audit(
+                &self.conn,
+                &self.project,
+                &self.scope,
+                key,
+                AuditAction::Delete,
+            )
+            .with_context(|| format!("failed to record delete audit log for key '{key}'"))?;
         }
 
         Ok(())
@@ -266,8 +354,14 @@ impl VaultClient {
             let decrypted = crypto::decrypt(&self.key, &value_blob)
                 .with_context(|| format!("failed to decrypt secret for key '{key}'"))?;
 
-            audit::record_audit(&self.conn, &self.project, &self.scope, &key, AuditAction::Read)
-                .with_context(|| format!("failed to record read audit log for key '{key}'"))?;
+            audit::record_audit(
+                &self.conn,
+                &self.project,
+                &self.scope,
+                &key,
+                AuditAction::Read,
+            )
+            .with_context(|| format!("failed to record read audit log for key '{key}'"))?;
 
             result.insert(key, decrypted);
         }
@@ -441,8 +535,7 @@ mod tests {
 
         // Ensure database initialized
         let conn1 = db::open_db(&db_path).unwrap();
-        let client_default =
-            VaultClient::from_connection(conn1, project, "default", key).unwrap();
+        let client_default = VaultClient::from_connection(conn1, project, "default", key).unwrap();
 
         client_default
             .set("DATABASE_URL", "postgres://prod/db")
@@ -450,8 +543,7 @@ mod tests {
 
         // Second client pointing to same database file but different scope "staging"
         let conn2 = db::open_db(&db_path).unwrap();
-        let client_staging =
-            VaultClient::from_connection(conn2, project, "staging", key).unwrap();
+        let client_staging = VaultClient::from_connection(conn2, project, "staging", key).unwrap();
 
         client_staging
             .set("DATABASE_URL", "postgres://stage/db")
@@ -554,5 +646,71 @@ mod tests {
         let client_wrong_key = VaultClient::from_connection(conn, "p", "default", key2).unwrap();
         let result = client_wrong_key.get("K");
         assert!(result.is_err(), "decryption with wrong key must fail");
+    }
+
+    #[test]
+    fn test_wrong_password_does_not_poison_keychain() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let db_path = temp_dir.path().join("vault.db");
+        let project = "poison-check-project";
+        clear_fallback_keychain();
+
+        // First open with valid password creates check_blob and caches key.
+        {
+            let client = VaultClient::open(&db_path, project, "default", "right-pw").unwrap();
+            client.set("K", "v").unwrap();
+        }
+        // Clear cached key so next open derives from password.
+        lock_project(&db_path, project).unwrap();
+
+        // Opening with wrong password must fail and must NOT cache wrong key.
+        let wrong = VaultClient::open(&db_path, project, "default", "wrong-pw");
+        assert!(wrong.is_err(), "wrong password must be rejected");
+        assert!(
+            VaultClient::open_with_cached_key(&db_path, project, "default")
+                .unwrap()
+                .is_none(),
+            "wrong password must not poison keychain"
+        );
+
+        // Opening with right password succeeds.
+        let ok = VaultClient::open(&db_path, project, "default", "right-pw").unwrap();
+        assert_eq!(ok.get("K").unwrap(), Some("v".to_string()));
+        lock_project(&db_path, project).unwrap();
+    }
+
+    #[test]
+    fn test_salt_scoped_isolation_for_same_project_name() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let db_a = temp_dir.path().join("a.db");
+        let db_b = temp_dir.path().join("b.db");
+        let project = "shared-name";
+        clear_fallback_keychain();
+
+        let client_a = VaultClient::open(&db_a, project, "default", "pw-alpha").unwrap();
+        client_a.set("SECRET", "from-a").unwrap();
+
+        let client_b = VaultClient::open(&db_b, project, "default", "pw-beta").unwrap();
+        client_b.set("SECRET", "from-b").unwrap();
+
+        // Both vaults must reopen with their own cached keys without colliding.
+        let reopened_a = VaultClient::open_with_cached_key(&db_a, project, "default")
+            .unwrap()
+            .expect("vault A cached key should verify");
+        let reopened_b = VaultClient::open_with_cached_key(&db_b, project, "default")
+            .unwrap()
+            .expect("vault B cached key should verify");
+
+        assert_eq!(
+            reopened_a.get("SECRET").unwrap(),
+            Some("from-a".to_string())
+        );
+        assert_eq!(
+            reopened_b.get("SECRET").unwrap(),
+            Some("from-b".to_string())
+        );
+
+        lock_project(&db_a, project).unwrap();
+        lock_project(&db_b, project).unwrap();
     }
 }

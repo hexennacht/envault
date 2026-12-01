@@ -47,6 +47,7 @@ fn test_password_prompt_masks_typed_characters() {
     // Store a secret first so the later read has a valid vault and key.
     let seed = Command::new(bin_path)
         .env("ENVAULT_PASSWORD", password)
+        .env("ENVAULT_NO_KEYCHAIN", "1")
         .args([
             "--db",
             db_path.to_str().unwrap(),
@@ -79,6 +80,7 @@ fn test_password_prompt_masks_typed_characters() {
             "MASK_KEY",
         ])
         .env_remove("ENVAULT_PASSWORD")
+        .env("ENVAULT_NO_KEYCHAIN", "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

@@ -7,12 +7,16 @@ use clap::{Parser, Subcommand};
 use crate::vault::VaultClient;
 
 pub mod audit;
+pub mod export;
 pub mod run;
 pub mod validate;
+pub mod vscode;
 
 pub use audit::handle_audit;
-pub use run::{handle_run, handle_run_with_schema};
+pub use export::{ExportFormat, ExportOptions, handle_export};
+pub use run::{build_env_map, handle_run, handle_run_with_options, handle_run_with_schema};
 pub use validate::{handle_validate, resolve_schema_path};
+pub use vscode::handle_vscode_init;
 
 /// Resolves the default scope from `config.toml` (if available), falling back to `"default"`.
 pub fn resolve_default_scope() -> String {
@@ -45,6 +49,10 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub db: Option<PathBuf>,
 
+    /// Never prompt for a master password on stdin; fail if no cached key or ENVAULT_PASSWORD is available
+    #[arg(long, global = true)]
+    pub non_interactive: bool,
+
     #[command(subcommand)]
     pub command: Option<Commands>,
 }
@@ -74,8 +82,32 @@ pub enum Commands {
     },
     /// Run a command with decrypted secrets injected as environment variables
     Run {
+        /// Optional path to schema file for default merging and validation
+        #[arg(long)]
+        schema: Option<PathBuf>,
+        /// Validate secrets against schema before spawning command
+        #[arg(long)]
+        validate: bool,
         #[arg(trailing_var_arg = true, required = true)]
         command: Vec<String>,
+    },
+    /// Export decrypted secrets safely (v1: --format env)
+    Export {
+        /// Output format
+        #[arg(long, value_enum, default_value_t = ExportFormat::Env)]
+        format: ExportFormat,
+        /// Destination file path (must be gitignored or --force; never tracked/resource dirs)
+        #[arg(long)]
+        output: Option<PathBuf>,
+        /// Optional path to schema file
+        #[arg(long)]
+        schema: Option<PathBuf>,
+        /// Validate secrets against schema before writing output
+        #[arg(long)]
+        validate: bool,
+        /// Override missing/unignored Git status (never overrides tracked files, symlinks, or resource/build dirs)
+        #[arg(long)]
+        force: bool,
     },
     /// Validate stored secrets against a schema file
     Validate {
@@ -84,6 +116,42 @@ pub enum Commands {
     },
     /// Print the audit log for the current project
     Audit,
+    /// Unlock the vault for the current project and cache the verified key in the OS keychain
+    Unlock,
+    /// Remove the cached key for the current project from the OS keychain
+    Lock,
+    /// Advisory Java toolchain and Spring placeholder diagnostics
+    Java {
+        #[command(subcommand)]
+        command: JavaCommands,
+    },
+    /// Visual Studio Code workspace integration
+    Vscode {
+        #[command(subcommand)]
+        command: VscodeCommands,
+    },
+}
+
+/// Subcommands for `envault java`.
+#[derive(Subcommand, Debug, Clone, PartialEq, Eq)]
+pub enum JavaCommands {
+    /// Check detected Java version and Spring placeholder coverage
+    Check {
+        /// Optional minimum Java major version to enforce (e.g. 17 or 21)
+        #[arg(long)]
+        min: Option<u32>,
+    },
+}
+
+/// Subcommands for `envault vscode`.
+#[derive(Subcommand, Debug, Clone, PartialEq, Eq)]
+pub enum VscodeCommands {
+    /// Generate create-if-absent .vscode templates and update .gitignore
+    Init {
+        /// Preview planned actions without modifying any files
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 /// Expands `~` or `~/...` in a path using the user's home directory.
@@ -170,11 +238,10 @@ pub const PASSWORD_MASK: char = '*';
 
 /// Resolves the master password:
 /// 1. Checks `ENVAULT_PASSWORD` environment variable first.
-/// 2. If stdin is interactive (a terminal), prompts the user without echo.
-/// 3. In test/headless environments (non-interactive stdin), falls back to a default password.
-///
-/// Step 2 writes a `*` for each typed character. Backspace, Ctrl-U and Ctrl-C work.
-pub fn resolve_password() -> anyhow::Result<String> {
+/// 2. If `!non_interactive` and stdin is interactive (a terminal), prompts the user without echo.
+/// 3. In unit tests (`#[cfg(test)]`), falls back to a deterministic test password when non-interactive.
+/// 4. In production non-TTY or `--non-interactive` mode, fails closed.
+pub fn resolve_password_with_mode(non_interactive: bool) -> anyhow::Result<String> {
     if let Some(password) = std::env::var("ENVAULT_PASSWORD")
         .ok()
         .filter(|p| !p.is_empty())
@@ -182,7 +249,7 @@ pub fn resolve_password() -> anyhow::Result<String> {
         return Ok(password);
     }
 
-    if std::io::stdin().is_terminal() {
+    if !non_interactive && std::io::stdin().is_terminal() {
         let config = rpassword::ConfigBuilder::new()
             .password_feedback_mask(PASSWORD_MASK)
             .build();
@@ -193,8 +260,28 @@ pub fn resolve_password() -> anyhow::Result<String> {
         }
         Ok(password)
     } else {
-        Ok("envault-default-password".to_string())
+        #[cfg(test)]
+        {
+            let _ = non_interactive;
+            if non_interactive {
+                anyhow::bail!(
+                    "no cached key available in --non-interactive mode; run 'envault unlock' in a terminal or set ENVAULT_PASSWORD"
+                );
+            }
+            Ok("envault-default-password".to_string())
+        }
+        #[cfg(not(test))]
+        {
+            anyhow::bail!(
+                "no cached key and stdin is not a terminal; run 'envault unlock' in a terminal or set ENVAULT_PASSWORD"
+            )
+        }
     }
+}
+
+/// Resolves the master password with interactive prompting enabled when stdin is a terminal.
+pub fn resolve_password() -> anyhow::Result<String> {
+    resolve_password_with_mode(false)
 }
 
 /// Handles the `set` subcommand.
@@ -289,41 +376,88 @@ pub fn handle_delete<'a>(
     Ok(())
 }
 
+fn resolve_vault_auth(
+    db_path: &Path,
+    project: &str,
+    scope: &str,
+    non_interactive: bool,
+) -> anyhow::Result<Option<String>> {
+    if VaultClient::open_with_cached_key(db_path, project, scope)?.is_some() {
+        Ok(None)
+    } else {
+        Ok(Some(resolve_password_with_mode(non_interactive)?))
+    }
+}
+
 /// Dispatches CLI command according to parsed arguments.
+/// Vault DB creation and password resolution happen lazily only for commands that access the vault.
 pub fn run_cli(args: Cli) -> anyhow::Result<()> {
     let command = match args.command {
         Some(cmd) => cmd,
         None => return Ok(()),
     };
 
-    let db_path = resolve_db_path(args.db.as_deref())?;
-    let project = resolve_project_name(args.project.as_deref())?;
-    let scope = args.scope;
-
-    // Check keychain before prompting user for password.
-    // If a cached key exists in keychain, skip prompting password and pass None.
-    // Only prompt on stdin when no cached key is found and ENVAULT_PASSWORD is not set.
-    let password = if crate::vault::load_key(&project)?.is_some() {
-        None
-    } else {
-        Some(resolve_password()?)
-    };
-
     match command {
+        Commands::Lock => {
+            let db_path = resolve_db_path(args.db.as_deref())?;
+            let project = resolve_project_name(args.project.as_deref())?;
+            crate::vault::lock_project(&db_path, &project)?;
+            eprintln!("Locked project '{project}'.");
+        }
+        Commands::Unlock => {
+            let db_path = resolve_db_path(args.db.as_deref())?;
+            let project = resolve_project_name(args.project.as_deref())?;
+            let scope = args.scope;
+            let password = resolve_vault_auth(&db_path, &project, &scope, args.non_interactive)?;
+            let _client = VaultClient::open(&db_path, &project, &scope, password.as_deref())?;
+            eprintln!("Unlocked project '{project}' in keychain.");
+        }
         Commands::Set { key_val } => {
+            let db_path = resolve_db_path(args.db.as_deref())?;
+            let project = resolve_project_name(args.project.as_deref())?;
+            let scope = args.scope;
+            let password = resolve_vault_auth(&db_path, &project, &scope, args.non_interactive)?;
             handle_set(&db_path, &project, &scope, password.as_deref(), &key_val)?;
         }
         Commands::Get { key } => {
+            let db_path = resolve_db_path(args.db.as_deref())?;
+            let project = resolve_project_name(args.project.as_deref())?;
+            let scope = args.scope;
+            let password = resolve_vault_auth(&db_path, &project, &scope, args.non_interactive)?;
             handle_get(&db_path, &project, &scope, password.as_deref(), &key)?;
         }
         Commands::List => {
+            let db_path = resolve_db_path(args.db.as_deref())?;
+            let project = resolve_project_name(args.project.as_deref())?;
+            let scope = args.scope;
+            let password = resolve_vault_auth(&db_path, &project, &scope, args.non_interactive)?;
             handle_list(&db_path, &project, &scope, password.as_deref())?;
         }
         Commands::Delete { key } => {
+            let db_path = resolve_db_path(args.db.as_deref())?;
+            let project = resolve_project_name(args.project.as_deref())?;
+            let scope = args.scope;
+            let password = resolve_vault_auth(&db_path, &project, &scope, args.non_interactive)?;
             handle_delete(&db_path, &project, &scope, password.as_deref(), &key)?;
         }
-        Commands::Run { command } => {
-            let code = run::handle_run(&db_path, &project, &scope, password.as_deref(), &command)?;
+        Commands::Run {
+            schema,
+            validate: validate_schema,
+            command,
+        } => {
+            let db_path = resolve_db_path(args.db.as_deref())?;
+            let project = resolve_project_name(args.project.as_deref())?;
+            let scope = args.scope;
+            let password = resolve_vault_auth(&db_path, &project, &scope, args.non_interactive)?;
+            let code = run::handle_run_with_options(
+                &db_path,
+                &project,
+                &scope,
+                password.as_deref(),
+                &command,
+                schema.as_deref(),
+                validate_schema,
+            )?;
             if code != 0 {
                 if std::env::var("ENVAULT_NO_EXIT").is_ok() {
                     anyhow::bail!("child process exited with code {}", code);
@@ -331,7 +465,62 @@ pub fn run_cli(args: Cli) -> anyhow::Result<()> {
                 std::process::exit(code);
             }
         }
+        Commands::Export {
+            format,
+            output,
+            schema,
+            validate: validate_schema,
+            force,
+        } => {
+            let db_path = resolve_db_path(args.db.as_deref())?;
+            let project = resolve_project_name(args.project.as_deref())?;
+            let scope = args.scope;
+            let password = resolve_vault_auth(&db_path, &project, &scope, args.non_interactive)?;
+            export::handle_export(
+                &db_path,
+                &project,
+                &scope,
+                password.as_deref(),
+                ExportOptions {
+                    format,
+                    output: output.as_deref(),
+                    schema: schema.as_deref(),
+                    validate: validate_schema,
+                    force,
+                },
+            )?;
+        }
+        Commands::Java { command } => match command {
+            JavaCommands::Check { min } => {
+                let cwd = std::env::current_dir()
+                    .context("failed to determine current working directory")?;
+                let project_root = crate::project::detect_project(&cwd)
+                    .map(|info| info.root)
+                    .unwrap_or(cwd);
+                let ok = crate::java::handle_java_check(&project_root, min)?;
+                if !ok {
+                    if std::env::var("ENVAULT_NO_EXIT").is_ok() {
+                        anyhow::bail!("java check failed minimum version requirement");
+                    }
+                    std::process::exit(1);
+                }
+            }
+        },
+        Commands::Vscode { command } => match command {
+            VscodeCommands::Init { dry_run } => {
+                let cwd = std::env::current_dir()
+                    .context("failed to determine current working directory")?;
+                let project_root = crate::project::detect_project(&cwd)
+                    .map(|info| info.root)
+                    .unwrap_or(cwd);
+                vscode::handle_vscode_init(&project_root, dry_run)?;
+            }
+        },
         Commands::Validate { schema } => {
+            let db_path = resolve_db_path(args.db.as_deref())?;
+            let project = resolve_project_name(args.project.as_deref())?;
+            let scope = args.scope;
+            let password = resolve_vault_auth(&db_path, &project, &scope, args.non_interactive)?;
             let ok = validate::handle_validate(
                 &db_path,
                 &project,
@@ -347,6 +536,10 @@ pub fn run_cli(args: Cli) -> anyhow::Result<()> {
             }
         }
         Commands::Audit => {
+            let db_path = resolve_db_path(args.db.as_deref())?;
+            let project = resolve_project_name(args.project.as_deref())?;
+            let scope = args.scope;
+            let password = resolve_vault_auth(&db_path, &project, &scope, args.non_interactive)?;
             audit::handle_audit(&db_path, &project, &scope, password.as_deref())?;
         }
     }
@@ -395,7 +588,65 @@ mod tests {
         assert_eq!(
             args.command,
             Some(Commands::Run {
+                schema: None,
+                validate: false,
                 command: vec!["echo".to_string(), "hello".to_string(), "world".to_string()]
+            })
+        );
+
+        let args = Cli::parse_from([
+            "envault",
+            "run",
+            "--validate",
+            "--schema",
+            "/tmp/.env.schema",
+            "--",
+            "java",
+            "--version",
+        ]);
+        assert_eq!(
+            args.command,
+            Some(Commands::Run {
+                schema: Some(PathBuf::from("/tmp/.env.schema")),
+                validate: true,
+                command: vec!["java".to_string(), "--version".to_string()]
+            })
+        );
+
+        let args = Cli::parse_from([
+            "envault",
+            "export",
+            "--format",
+            "env",
+            "--output",
+            ".env.local",
+            "--validate",
+            "--force",
+        ]);
+        assert_eq!(
+            args.command,
+            Some(Commands::Export {
+                format: ExportFormat::Env,
+                output: Some(PathBuf::from(".env.local")),
+                schema: None,
+                validate: true,
+                force: true,
+            })
+        );
+
+        let args = Cli::parse_from(["envault", "java", "check", "--min", "17"]);
+        assert_eq!(
+            args.command,
+            Some(Commands::Java {
+                command: JavaCommands::Check { min: Some(17) }
+            })
+        );
+
+        let args = Cli::parse_from(["envault", "vscode", "init", "--dry-run"]);
+        assert_eq!(
+            args.command,
+            Some(Commands::Vscode {
+                command: VscodeCommands::Init { dry_run: true }
             })
         );
 
@@ -409,6 +660,13 @@ mod tests {
 
         let args = Cli::parse_from(["envault", "audit"]);
         assert_eq!(args.command, Some(Commands::Audit));
+
+        let args = Cli::parse_from(["envault", "--non-interactive", "unlock"]);
+        assert!(args.non_interactive);
+        assert_eq!(args.command, Some(Commands::Unlock));
+
+        let args = Cli::parse_from(["envault", "lock"]);
+        assert_eq!(args.command, Some(Commands::Lock));
     }
 
     #[test]
@@ -546,5 +804,18 @@ mod tests {
         // tests/cli_password_mask_test.rs, which drives a pseudo terminal.
         assert_eq!(PASSWORD_MASK, '*');
         assert_eq!(PASSWORD_PROMPT, "Enter master password: ");
+    }
+
+    #[test]
+    fn test_resolve_password_non_interactive_fails_without_env() {
+        let previous = std::env::var("ENVAULT_PASSWORD").ok();
+        unsafe {
+            std::env::remove_var("ENVAULT_PASSWORD");
+        }
+        let err = resolve_password_with_mode(true);
+        if let Some(value) = previous {
+            unsafe { std::env::set_var("ENVAULT_PASSWORD", value) };
+        }
+        assert!(err.is_err());
     }
 }

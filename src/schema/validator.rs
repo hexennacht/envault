@@ -1,5 +1,5 @@
-use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 
 use crate::schema::types::{SchemaEntry, SchemaType};
 
@@ -65,6 +65,26 @@ pub fn validate(
     errors
 }
 
+/// Returns true when `val` has the shape `jdbc:<subprotocol>:<subname>`.
+///
+/// The subprotocol and the subname must both be non-empty, and the value must
+/// contain no whitespace. LAWS.bend `L9` `jdbc_accepts_only_jdbc` mirrors this
+/// rule.
+fn is_valid_jdbc_url(val: &str) -> bool {
+    if val.chars().any(|c| c.is_whitespace()) {
+        return false;
+    }
+
+    let Some(rest) = val.strip_prefix("jdbc:") else {
+        return false;
+    };
+
+    match rest.split_once(':') {
+        Some((subprotocol, subname)) => !subprotocol.is_empty() && !subname.is_empty(),
+        None => false,
+    }
+}
+
 fn validate_type(
     key: &str,
     schema_type: &SchemaType,
@@ -103,6 +123,18 @@ fn validate_type(
                 });
             }
         }
+        SchemaType::Jdbc => {
+            if !is_valid_jdbc_url(val) {
+                errors.push(ValidationError {
+                    key: key.to_string(),
+                    rule: "jdbc".to_string(),
+                    message: format!(
+                        "expected JDBC URL of the form jdbc:<subprotocol>:<subname>, got \"{}\"",
+                        val
+                    ),
+                });
+            }
+        }
         SchemaType::Bool => {
             if !val.eq_ignore_ascii_case("true") && !val.eq_ignore_ascii_case("false") {
                 errors.push(ValidationError {
@@ -126,11 +158,7 @@ fn validate_type(
                 errors.push(ValidationError {
                     key: key.to_string(),
                     rule: "enum".to_string(),
-                    message: format!(
-                        "expected one of [{}], got \"{}\"",
-                        variants.join(", "),
-                        val
-                    ),
+                    message: format!("expected one of [{}], got \"{}\"", variants.join(", "), val),
                 });
             }
         }
@@ -179,7 +207,11 @@ mod tests {
 
     #[test]
     fn test_required_key_missing_with_default_value_treated_as_satisfied() {
-        let mut entry = make_entry("APP_ENV", true, SchemaType::Enum(vec!["development".into(), "production".into()]));
+        let mut entry = make_entry(
+            "APP_ENV",
+            true,
+            SchemaType::Enum(vec!["development".into(), "production".into()]),
+        );
         entry.default_value = Some("development".to_string());
         let entries = vec![entry];
         let secrets = HashMap::new();
@@ -258,6 +290,133 @@ mod tests {
     }
 
     #[test]
+    fn test_jdbc_validation() {
+        let entries = vec![make_entry("DATASOURCE_URL", false, SchemaType::Jdbc)];
+
+        // Valid JDBC URLs.
+        let valid_cases = [
+            "jdbc:postgresql://localhost:5432/db",
+            "jdbc:h2:mem:test",
+            "jdbc:mysql://127.0.0.1:3306/app?useSSL=false",
+            "jdbc:mariadb://db.internal:3306/app",
+            "jdbc:oracle:thin:@localhost:1521:xe",
+        ];
+        for case in valid_cases {
+            let mut secrets = HashMap::new();
+            secrets.insert("DATASOURCE_URL".to_string(), case.to_string());
+            assert!(
+                validate(&entries, &secrets).is_empty(),
+                "expected '{}' to be a valid JDBC URL",
+                case
+            );
+        }
+
+        // Invalid JDBC URLs.
+        let invalid_cases = [
+            "jdbc:postgresql",
+            "jdbc::db",
+            "jdbc:pg:",
+            "jdbc:",
+            "jdbc",
+            "https://example.com",
+            "postgresql://localhost:5432/db",
+            "jdbc:postgresql://local host:5432/db",
+            " jdbc:postgresql://localhost:5432/db",
+            "jdbc:h2:mem:te st",
+        ];
+        for case in invalid_cases {
+            let mut secrets = HashMap::new();
+            secrets.insert("DATASOURCE_URL".to_string(), case.to_string());
+            let errors = validate(&entries, &secrets);
+            assert_eq!(
+                errors.len(),
+                1,
+                "expected '{}' to fail JDBC validation",
+                case
+            );
+            assert_eq!(errors[0].rule, "jdbc");
+            assert_eq!(
+                errors[0].message,
+                format!(
+                    "expected JDBC URL of the form jdbc:<subprotocol>:<subname>, got \"{}\"",
+                    case
+                )
+            );
+        }
+    }
+
+    /// LAWS.bend `L9` `jdbc_accepts_only_jdbc`: a `@type=jdbc` key accepts a
+    /// JDBC URL and rejects every other scheme.
+    #[test]
+    fn jdbc_accepts_only_jdbc() {
+        let entries = vec![make_entry("DS_URL", false, SchemaType::Jdbc)];
+
+        let mut secrets = HashMap::new();
+        secrets.insert(
+            "DS_URL".to_string(),
+            "jdbc:postgresql://localhost:5432/db".to_string(),
+        );
+        assert!(validate(&entries, &secrets).is_empty());
+
+        let mut secrets = HashMap::new();
+        secrets.insert("DS_URL".to_string(), "jdbc:h2:mem:test".to_string());
+        assert!(validate(&entries, &secrets).is_empty());
+
+        for scheme_value in [
+            "http://example.com",
+            "https://example.com",
+            "ftp://example.com",
+            "postgres://user:pass@localhost/db",
+            "localhost:5432",
+            "",
+        ] {
+            let mut secrets = HashMap::new();
+            secrets.insert("DS_URL".to_string(), scheme_value.to_string());
+            let errors = validate(&entries, &secrets);
+            assert_eq!(
+                errors.len(),
+                1,
+                "expected '{}' to be rejected",
+                scheme_value
+            );
+            assert_eq!(errors[0].rule, "jdbc");
+        }
+    }
+
+    /// LAWS.bend `L9` `url_rejects_jdbc`: a `@type=url` key stays restricted to
+    /// `http://` and `https://`, so it rejects JDBC URLs.
+    #[test]
+    fn url_rejects_jdbc() {
+        let entries = vec![make_entry("ENDPOINT", false, SchemaType::Url)];
+
+        let mut secrets = HashMap::new();
+        secrets.insert(
+            "ENDPOINT".to_string(),
+            "jdbc:postgresql://localhost:5432/db".to_string(),
+        );
+        let errors = validate(&entries, &secrets);
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].rule, "url");
+        assert_eq!(
+            errors[0].message,
+            "expected URL starting with http:// or https://, got \"jdbc:postgresql://localhost:5432/db\""
+        );
+
+        let mut secrets = HashMap::new();
+        secrets.insert("ENDPOINT".to_string(), "jdbc:h2:mem:test".to_string());
+        let errors = validate(&entries, &secrets);
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].rule, "url");
+
+        // `http://` and `https://` still pass.
+        for ok in ["http://example.com", "https://example.com/api"] {
+            let mut secrets = HashMap::new();
+            secrets.insert("ENDPOINT".to_string(), ok.to_string());
+            assert!(validate(&entries, &secrets).is_empty());
+        }
+    }
+
+    #[test]
     fn test_url_validation() {
         let entries = vec![make_entry("ENDPOINT", false, SchemaType::Url)];
 
@@ -266,7 +425,10 @@ mod tests {
         secrets.insert("ENDPOINT".to_string(), "https://example.com".to_string());
         assert!(validate(&entries, &secrets).is_empty());
 
-        secrets.insert("ENDPOINT".to_string(), "http://localhost:8080/api".to_string());
+        secrets.insert(
+            "ENDPOINT".to_string(),
+            "http://localhost:8080/api".to_string(),
+        );
         assert!(validate(&entries, &secrets).is_empty());
 
         // Invalid URL: "ftp://..."
@@ -306,7 +468,12 @@ mod tests {
             let mut secrets = HashMap::new();
             secrets.insert("FLAG".to_string(), case.to_string());
             let errors = validate(&entries, &secrets);
-            assert_eq!(errors.len(), 1, "expected '{}' to fail bool validation", case);
+            assert_eq!(
+                errors.len(),
+                1,
+                "expected '{}' to fail bool validation",
+                case
+            );
             assert_eq!(errors[0].rule, "bool");
             assert_eq!(
                 errors[0].message,
@@ -319,7 +486,13 @@ mod tests {
     fn test_integer_validation() {
         let entries = vec![make_entry("COUNT", false, SchemaType::Integer)];
 
-        let valid_cases = ["123", "-4", "0", "9223372036854775807", "-9223372036854775808"];
+        let valid_cases = [
+            "123",
+            "-4",
+            "0",
+            "9223372036854775807",
+            "-9223372036854775808",
+        ];
         for case in valid_cases {
             let mut secrets = HashMap::new();
             secrets.insert("COUNT".to_string(), case.to_string());
@@ -335,7 +508,12 @@ mod tests {
             let mut secrets = HashMap::new();
             secrets.insert("COUNT".to_string(), case.to_string());
             let errors = validate(&entries, &secrets);
-            assert_eq!(errors.len(), 1, "expected '{}' to fail integer validation", case);
+            assert_eq!(
+                errors.len(),
+                1,
+                "expected '{}' to fail integer validation",
+                case
+            );
             assert_eq!(errors[0].rule, "integer");
             assert_eq!(
                 errors[0].message,
@@ -389,7 +567,10 @@ mod tests {
         let errors = validate(&entries, &secrets);
         assert_eq!(errors.len(), 1);
         assert_eq!(errors[0].rule, "string");
-        assert_eq!(errors[0].message, "expected non-empty string, got empty value");
+        assert_eq!(
+            errors[0].message,
+            "expected non-empty string, got empty value"
+        );
     }
 
     #[test]
@@ -397,7 +578,11 @@ mod tests {
         let entries = vec![
             make_entry("DB_URL", true, SchemaType::Url),
             make_entry("PORT", true, SchemaType::Port),
-            make_entry("LOG_LEVEL", false, SchemaType::Enum(vec!["debug".into(), "info".into(), "error".into()])),
+            make_entry(
+                "LOG_LEVEL",
+                false,
+                SchemaType::Enum(vec!["debug".into(), "info".into(), "error".into()]),
+            ),
         ];
 
         let mut secrets = HashMap::new();

@@ -39,9 +39,63 @@ jobs:
       - name: Run cargo test
         run: cargo test --all-targets --all-features
 
+      - name: Install Bend and verify proofs
+        shell: bash
+        run: |
+          curl -fsSL https://bend-lang.com/install.sh | sh
+          export PATH="$HOME/.bend/bin:$PATH"
+          bend envault_java.bend --check-only
+          bend PROOF.bend
+
+  java-matrix:
+    name: Java ${{ matrix.java }} Integration
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        java: ['17', '21']
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Set up Java ${{ matrix.java }}
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ matrix.java }}
+
+      - name: Run Java ${{ matrix.java }} smoke test with envault
+        shell: bash
+        run: |
+          cargo build --bin envault
+          BIN="$PWD/target/debug/envault"
+          "$BIN" java check --min "${{ matrix.java }}"
+          WORK="$(mktemp -d)"
+          cat > "$WORK/Main.java" <<'EOF'
+          public class Main {
+              public static void main(String[] args) {
+                  String val = System.getenv("ENVAULT_JAVA_SMOKE");
+                  if (!"ok_from_vault".equals(val)) {
+                      System.err.println("unexpected env: " + val);
+                      System.exit(2);
+                  }
+                  System.out.println("java=" + Runtime.version().feature() + " val=" + val);
+              }
+          }
+          EOF
+          javac --release "${{ matrix.java }}" -d "$WORK" "$WORK/Main.java"
+          ENVAULT_PASSWORD=ci-test-pw ENVAULT_NO_KEYCHAIN=1 "$BIN" --db "$WORK/vault.db" --project java-ci set ENVAULT_JAVA_SMOKE=ok_from_vault
+          ENVAULT_PASSWORD=ci-test-pw ENVAULT_NO_KEYCHAIN=1 "$BIN" --db "$WORK/vault.db" --project java-ci run -- java -cp "$WORK" Main
+
   tag-and-release:
     name: Tag & Create Release
-    needs: test
+    needs: [test, java-matrix]
     runs-on: ubuntu-latest
     permissions:
       contents: write
