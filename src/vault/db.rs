@@ -50,11 +50,69 @@ pub fn init_db(conn: &Connection) -> anyhow::Result<()> {
             salt        BLOB NOT NULL,
             created_at  INTEGER NOT NULL
         );
+
+        CREATE TABLE IF NOT EXISTS project_meta (
+            project     TEXT PRIMARY KEY,
+            check_blob  BLOB NOT NULL,
+            created_at  INTEGER NOT NULL
+        );
         "#,
     )
     .context("failed to initialize vault database schema")?;
 
     Ok(())
+}
+
+/// Retrieve the per-project encrypted key-check blob, if present.
+pub fn get_project_key_check(conn: &Connection, project: &str) -> anyhow::Result<Option<Vec<u8>>> {
+    let mut stmt = conn
+        .prepare("SELECT check_blob FROM project_meta WHERE project = ?1")
+        .context("failed to prepare project_meta query")?;
+
+    let mut rows = stmt
+        .query(rusqlite::params![project])
+        .context("failed to query project_meta")?;
+    if let Some(row) = rows.next().context("failed to read project_meta row")? {
+        let blob: Vec<u8> = row.get(0).context("failed to read check_blob column")?;
+        Ok(Some(blob))
+    } else {
+        Ok(None)
+    }
+}
+
+/// Save the per-project encrypted key-check blob in project_meta.
+pub fn set_project_key_check(
+    conn: &Connection,
+    project: &str,
+    check_blob: &[u8],
+) -> anyhow::Result<()> {
+    let now = chrono::Utc::now().timestamp();
+    conn.execute(
+        r#"
+        INSERT INTO project_meta (project, check_blob, created_at)
+        VALUES (?1, ?2, ?3)
+        ON CONFLICT(project) DO UPDATE SET check_blob = excluded.check_blob;
+        "#,
+        rusqlite::params![project, check_blob, now],
+    )
+    .context("failed to insert or update project_meta check_blob")?;
+    Ok(())
+}
+
+/// Fetch one existing encrypted secret blob for `project` (across any scope) for lazy key verification.
+pub fn get_any_secret_blob(conn: &Connection, project: &str) -> anyhow::Result<Option<Vec<u8>>> {
+    let mut stmt = conn
+        .prepare("SELECT value_blob FROM secrets WHERE project = ?1 LIMIT 1")
+        .context("failed to prepare sample secret query")?;
+    let mut rows = stmt
+        .query(rusqlite::params![project])
+        .context("failed to query sample secret")?;
+    if let Some(row) = rows.next().context("failed to read sample secret row")? {
+        let blob: Vec<u8> = row.get(0).context("failed to read value_blob")?;
+        Ok(Some(blob))
+    } else {
+        Ok(None)
+    }
 }
 
 /// Returns the default vault database path: `~/.config/envault/vault.db`.
@@ -72,8 +130,12 @@ pub fn default_db_path() -> anyhow::Result<PathBuf> {
 pub fn open_db(path: impl AsRef<Path>) -> anyhow::Result<Connection> {
     let path = path.as_ref();
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("failed to create database directory at {}", parent.display()))?;
+        std::fs::create_dir_all(parent).with_context(|| {
+            format!(
+                "failed to create database directory at {}",
+                parent.display()
+            )
+        })?;
     }
     let conn = Connection::open(path)
         .with_context(|| format!("failed to open database at {}", path.display()))?;
@@ -83,8 +145,7 @@ pub fn open_db(path: impl AsRef<Path>) -> anyhow::Result<Connection> {
 
 /// Open an in-memory database and initialize its schema (useful for tests).
 pub fn open_in_memory() -> anyhow::Result<Connection> {
-    let conn = Connection::open_in_memory()
-        .context("failed to open in-memory SQLite database")?;
+    let conn = Connection::open_in_memory().context("failed to open in-memory SQLite database")?;
     init_db(&conn)?;
     Ok(conn)
 }
@@ -164,7 +225,10 @@ mod tests {
             "INSERT INTO secrets (project, scope, key, value_blob, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             rusqlite::params!["proj", "default", "API_KEY", vec![4u8, 5, 6], now, now],
         );
-        assert!(duplicate_insert.is_err(), "duplicate secret must violate UNIQUE constraint");
+        assert!(
+            duplicate_insert.is_err(),
+            "duplicate secret must violate UNIQUE constraint"
+        );
     }
 
     #[test]
@@ -191,7 +255,10 @@ mod tests {
             "INSERT INTO vault_meta (id, salt, created_at) VALUES (2, ?1, 1000)",
             rusqlite::params![vec![0u8; 32]],
         );
-        assert!(invalid_insert.is_err(), "vault_meta id != 1 must fail CHECK constraint");
+        assert!(
+            invalid_insert.is_err(),
+            "vault_meta id != 1 must fail CHECK constraint"
+        );
     }
 
     #[test]

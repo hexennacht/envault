@@ -2,8 +2,8 @@ use argon2::{Algorithm, Argon2, Params, Version};
 use rand::RngCore;
 
 pub const ARGON2_M_COST: u32 = 65536; // 64 MiB
-pub const ARGON2_T_COST: u32 = 3;     // 3 iterations
-pub const ARGON2_P_COST: u32 = 4;     // 4 lanes parallelism
+pub const ARGON2_T_COST: u32 = 3; // 3 iterations
+pub const ARGON2_P_COST: u32 = 4; // 4 lanes parallelism
 pub const KEY_LEN: usize = 32;
 
 /// Derive a 32-byte encryption key from a password and salt using Argon2id.
@@ -39,7 +39,10 @@ mod tests {
         let key1 = derive_key(password, &salt).expect("first key derivation should succeed");
         let key2 = derive_key(password, &salt).expect("second key derivation should succeed");
 
-        assert_eq!(key1, key2, "same password and salt must produce identical key");
+        assert_eq!(
+            key1, key2,
+            "same password and salt must produce identical key"
+        );
         assert_ne!(key1, [0u8; 32], "derived key must not be all zeroes");
     }
 

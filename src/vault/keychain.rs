@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::{LazyLock, RwLock};
+use std::sync::{LazyLock, Once, RwLock};
 
 use keyring::Entry;
 
@@ -8,17 +8,47 @@ pub const SERVICE_NAME: &str = "envault";
 static FALLBACK_KEYCHAIN: LazyLock<RwLock<HashMap<String, [u8; 32]>>> =
     LazyLock::new(|| RwLock::new(HashMap::new()));
 
-/// Store derived encryption key for a project in the OS keychain with fallback cache.
+static KEYRING_WARN_ONCE: Once = Once::new();
+
+fn os_keyring_disabled() -> bool {
+    cfg!(test)
+        || std::env::var("ENVAULT_NO_KEYCHAIN")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false)
+}
+
+fn warn_keyring_unavailable(err: &keyring::Error) {
+    KEYRING_WARN_ONCE.call_once(|| {
+        eprintln!(
+            "warning: OS keychain unavailable ({err}); session keys will not persist across runs"
+        );
+    });
+}
+
+/// Derive a vault-salt-scoped keychain account name so two vaults with the same project name
+/// never share a cached key.
+pub fn salt_scoped_account(project: &str, salt: &[u8]) -> String {
+    let prefix: String = salt.iter().take(8).map(|b| format!("{b:02x}")).collect();
+    format!("{project}:{prefix}")
+}
+
+/// Store derived encryption key for a project (or salt-scoped account) in the OS keychain
+/// with an in-memory fallback cache.
 pub fn store_key(project: &str, key: &[u8; 32]) -> anyhow::Result<()> {
-    // 1. Update in-memory fallback cache
+    store_key_for_account(project, key)
+}
+
+/// Store derived encryption key under an explicit keychain account name.
+pub fn store_key_for_account(account: &str, key: &[u8; 32]) -> anyhow::Result<()> {
     if let Ok(mut store) = FALLBACK_KEYCHAIN.write() {
-        store.insert(project.to_string(), *key);
+        store.insert(account.to_string(), *key);
     }
 
-    // 2. Try OS keyring
-    if let Ok(entry) = Entry::new(SERVICE_NAME, project) {
-        // Fallback gracefully if OS keyring fails (headless CI, no storage backend)
-        let _ = entry.set_secret(key);
+    if !os_keyring_disabled()
+        && let Ok(entry) = Entry::new(SERVICE_NAME, account)
+        && let Err(err) = entry.set_secret(key)
+    {
+        warn_keyring_unavailable(&err);
     }
 
     Ok(())
@@ -26,17 +56,26 @@ pub fn store_key(project: &str, key: &[u8; 32]) -> anyhow::Result<()> {
 
 /// Load derived encryption key for a project from OS keychain, environment variable, or fallback cache.
 pub fn load_key(project: &str) -> anyhow::Result<Option<[u8; 32]>> {
+    load_key_for_account(project, project)
+}
+
+/// Load derived encryption key using an explicit keychain account name while still honoring
+/// `ENVAULT_KEY_<PROJECT>` / `ENVAULT_KEY` environment variable overrides.
+pub fn load_key_for_account(
+    account: &str,
+    project_for_env: &str,
+) -> anyhow::Result<Option<[u8; 32]>> {
     // 1. Check in-memory fallback cache
     let in_memory = FALLBACK_KEYCHAIN
         .read()
         .ok()
-        .and_then(|store| store.get(project).copied());
+        .and_then(|store| store.get(account).copied());
     if let Some(key) = in_memory {
         return Ok(Some(key));
     }
 
     // 2. Check environment variable fallback (e.g. ENVAULT_KEY_<PROJECT> or ENVAULT_KEY)
-    let env_var_name = format!("ENVAULT_KEY_{}", sanitize_env_name(project));
+    let env_var_name = format!("ENVAULT_KEY_{}", sanitize_env_name(project_for_env));
     let env_key = std::env::var(&env_var_name)
         .ok()
         .or_else(|| std::env::var("ENVAULT_KEY").ok())
@@ -44,13 +83,15 @@ pub fn load_key(project: &str) -> anyhow::Result<Option<[u8; 32]>> {
 
     if let Some(key) = env_key {
         if let Ok(mut store) = FALLBACK_KEYCHAIN.write() {
-            store.insert(project.to_string(), key);
+            store.insert(account.to_string(), key);
         }
         return Ok(Some(key));
     }
 
     // 3. Check OS keyring
-    if let Ok(entry) = Entry::new(SERVICE_NAME, project) {
+    if !os_keyring_disabled()
+        && let Ok(entry) = Entry::new(SERVICE_NAME, account)
+    {
         match entry.get_secret() {
             Ok(bytes) => {
                 let resolved_key = if bytes.len() == 32 {
@@ -65,7 +106,7 @@ pub fn load_key(project: &str) -> anyhow::Result<Option<[u8; 32]>> {
 
                 if let Some(key) = resolved_key {
                     if let Ok(mut store) = FALLBACK_KEYCHAIN.write() {
-                        store.insert(project.to_string(), key);
+                        store.insert(account.to_string(), key);
                     }
                     return Ok(Some(key));
                 }
@@ -73,8 +114,8 @@ pub fn load_key(project: &str) -> anyhow::Result<Option<[u8; 32]>> {
             Err(keyring::Error::NoEntry) => {
                 // Not found in keyring
             }
-            Err(_e) => {
-                // Keyring error (unavailable, locked, headless CI) -> graceful fallback
+            Err(err) => {
+                warn_keyring_unavailable(&err);
             }
         }
     }
@@ -84,11 +125,18 @@ pub fn load_key(project: &str) -> anyhow::Result<Option<[u8; 32]>> {
 
 /// Delete cached key from OS keychain and fallback cache for a given project.
 pub fn delete_key(project: &str) -> anyhow::Result<()> {
+    delete_key_for_account(project)
+}
+
+/// Delete cached key from OS keychain and fallback cache for an explicit account name.
+pub fn delete_key_for_account(account: &str) -> anyhow::Result<()> {
     if let Ok(mut store) = FALLBACK_KEYCHAIN.write() {
-        store.remove(project);
+        store.remove(account);
     }
 
-    if let Ok(entry) = Entry::new(SERVICE_NAME, project) {
+    if !os_keyring_disabled()
+        && let Ok(entry) = Entry::new(SERVICE_NAME, account)
+    {
         let _ = entry.delete_credential();
     }
 
@@ -137,7 +185,6 @@ mod tests {
         let proj = "test-proj-fallback";
         let key = [0xabu8; 32];
 
-        // Ensure clean state
         let _ = delete_key(proj);
 
         store_key(proj, &key).expect("store_key should succeed");
@@ -150,12 +197,21 @@ mod tests {
     }
 
     #[test]
+    fn test_salt_scoped_account_distinct_across_salts() {
+        let salt_a = [0x11u8; 32];
+        let salt_b = [0x22u8; 32];
+        let acct_a = salt_scoped_account("my-app", &salt_a);
+        let acct_b = salt_scoped_account("my-app", &salt_b);
+        assert_ne!(acct_a, acct_b);
+        assert!(acct_a.starts_with("my-app:"));
+    }
+
+    #[test]
     fn test_env_var_fallback() {
         let proj = "test-env-proj";
         let key = [0x55u8; 32];
         let hex_str: String = key.iter().map(|b| format!("{b:02x}")).collect();
 
-        // Clear memory
         clear_fallback_keychain();
 
         let env_var = "ENVAULT_KEY_TEST_ENV_PROJ";
@@ -178,7 +234,6 @@ mod tests {
         let hex_str: String = raw.iter().map(|b| format!("{b:02x}")).collect();
         assert_eq!(parse_hex_key(&hex_str), Some(raw));
 
-        // Invalid lengths or characters
         assert_eq!(parse_hex_key("abcd"), None);
         assert_eq!(parse_hex_key(&"z".repeat(64)), None);
     }

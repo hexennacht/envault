@@ -1,7 +1,7 @@
-use std::process::Command;
 use envault::cli::{
-    get_secret_value, handle_delete, handle_set, list_secret_keys, run_cli, Cli, Commands,
+    Cli, Commands, get_secret_value, handle_delete, handle_set, list_secret_keys, run_cli,
 };
+use std::process::Command;
 use tempfile::tempdir;
 
 #[test]
@@ -66,10 +66,22 @@ fn test_cli_custom_scope_isolation() {
     let password = "test-master-password";
 
     // Store different values for same key in different scopes
-    handle_set(&db_path, project, "staging", password, "API_URL=https://staging.example.com")
-        .unwrap();
-    handle_set(&db_path, project, "production", password, "API_URL=https://prod.example.com")
-        .unwrap();
+    handle_set(
+        &db_path,
+        project,
+        "staging",
+        password,
+        "API_URL=https://staging.example.com",
+    )
+    .unwrap();
+    handle_set(
+        &db_path,
+        project,
+        "production",
+        password,
+        "API_URL=https://prod.example.com",
+    )
+    .unwrap();
 
     let staging_val = get_secret_value(&db_path, project, "staging", password, "API_URL").unwrap();
     let prod_val = get_secret_value(&db_path, project, "production", password, "API_URL").unwrap();
@@ -87,36 +99,83 @@ fn test_cli_run_cli_dispatch() {
     let db_path = temp.path().join("vault.db");
     let project = "test-proj-dispatch";
     let scope = "custom-scope";
+    let password = "dispatch-test-password";
+
+    let prev = std::env::var("ENVAULT_PASSWORD").ok();
+    unsafe {
+        std::env::set_var("ENVAULT_PASSWORD", password);
+    }
 
     // Use run_cli with Commands::Set
     let set_args = Cli {
         project: Some(project.to_string()),
         scope: scope.to_string(),
         db: Some(db_path.clone()),
+        non_interactive: true,
         command: Some(Commands::Set {
             key_val: "DISPATCH_KEY=dispatched_value".to_string(),
         }),
     };
-    run_cli(set_args).expect("run_cli Set should succeed");
+    let set_res = run_cli(set_args);
 
     // Verify stored
-    let val = get_secret_value(&db_path, project, scope, "envault-default-password", "DISPATCH_KEY")
-        .expect("secret should exist");
-    assert_eq!(val, "dispatched_value");
+    let val_res = get_secret_value(&db_path, project, scope, password, "DISPATCH_KEY");
 
     // Use run_cli with Commands::Delete
     let del_args = Cli {
         project: Some(project.to_string()),
         scope: scope.to_string(),
         db: Some(db_path.clone()),
+        non_interactive: true,
         command: Some(Commands::Delete {
             key: "DISPATCH_KEY".to_string(),
         }),
     };
-    run_cli(del_args).expect("run_cli Delete should succeed");
+    let del_res = run_cli(del_args);
 
-    let val = get_secret_value(&db_path, project, scope, "envault-default-password", "DISPATCH_KEY");
+    match prev {
+        Some(v) => unsafe { std::env::set_var("ENVAULT_PASSWORD", v) },
+        None => unsafe { std::env::remove_var("ENVAULT_PASSWORD") },
+    }
+
+    set_res.expect("run_cli Set should succeed");
+    assert_eq!(val_res.expect("secret should exist"), "dispatched_value");
+    del_res.expect("run_cli Delete should succeed");
+
+    let val = get_secret_value(&db_path, project, scope, password, "DISPATCH_KEY");
     assert!(val.is_err());
+}
+
+#[test]
+fn test_non_tty_without_cached_key_fails_closed() {
+    let bin_path = env!("CARGO_BIN_EXE_envault");
+    let temp = tempdir().expect("tempdir should be created");
+    let db_path = temp.path().join("vault.db");
+
+    let out = Command::new(bin_path)
+        .env_remove("ENVAULT_PASSWORD")
+        .env_remove("ENVAULT_KEY")
+        .env("ENVAULT_NO_KEYCHAIN", "1")
+        .stdin(std::process::Stdio::null())
+        .args([
+            "--db",
+            db_path.to_str().unwrap(),
+            "--project",
+            "headless-proj",
+            "list",
+        ])
+        .output()
+        .expect("list should execute");
+
+    assert!(
+        !out.status.success(),
+        "non-TTY run without cached key or ENVAULT_PASSWORD must fail closed"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("unlock") || stderr.contains("ENVAULT_PASSWORD"),
+        "expected actionable error on stderr, got: {stderr}"
+    );
 }
 
 #[test]

@@ -1,6 +1,6 @@
 use aes_gcm::{
-    aead::{AeadInPlace, KeyInit},
     Aes256Gcm, Key, Nonce, Tag,
+    aead::{AeadInPlace, KeyInit},
 };
 use anyhow::Context;
 use rand::RngCore;
@@ -84,8 +84,8 @@ pub fn encrypt_payload(key: &[u8; 32], plaintext: &str) -> anyhow::Result<Encryp
 
 /// Decrypt binary payload formatted as IV (12 bytes) | ciphertext | tag (16 bytes).
 pub fn decrypt(key: &[u8; 32], payload: &[u8]) -> anyhow::Result<String> {
-    let parsed = EncryptedPayload::from_bytes(payload)
-        .context("failed to parse encrypted payload")?;
+    let parsed =
+        EncryptedPayload::from_bytes(payload).context("failed to parse encrypted payload")?;
     decrypt_payload(key, &parsed)
 }
 
@@ -99,10 +99,13 @@ pub fn decrypt_payload(key: &[u8; 32], payload: &EncryptedPayload) -> anyhow::Re
 
     cipher
         .decrypt_in_place_detached(nonce, b"", &mut buffer, tag)
-        .map_err(|_| anyhow::anyhow!("decryption failed: authentication tag mismatch or corrupted ciphertext"))?;
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "decryption failed: authentication tag mismatch or corrupted ciphertext"
+            )
+        })?;
 
-    let plaintext = String::from_utf8(buffer)
-        .context("decrypted payload is not valid UTF-8")?;
+    let plaintext = String::from_utf8(buffer).context("decrypted payload is not valid UTF-8")?;
 
     Ok(plaintext)
 }
@@ -146,7 +149,10 @@ mod tests {
         encrypted[ciphertext_idx] ^= 0x55;
 
         let result = decrypt(&key, &encrypted);
-        assert!(result.is_err(), "decryption of tampered ciphertext must fail");
+        assert!(
+            result.is_err(),
+            "decryption of tampered ciphertext must fail"
+        );
     }
 
     #[test]

@@ -112,7 +112,11 @@ pub fn get_audit_log(conn: &Connection, project: &str) -> anyhow::Result<Vec<Aud
         .query_map(rusqlite::params![project], |row| {
             let action_str: String = row.get(4)?;
             let action = action_str.parse::<AuditAction>().map_err(|e| {
-                rusqlite::Error::FromSqlConversionFailure(4, rusqlite::types::Type::Text, Box::new(e))
+                rusqlite::Error::FromSqlConversionFailure(
+                    4,
+                    rusqlite::types::Type::Text,
+                    Box::new(e),
+                )
             })?;
             Ok(AuditEntry {
                 id: row.get(0)?,
@@ -139,12 +143,44 @@ mod tests {
     fn test_record_and_get_audit_log() {
         let conn = open_in_memory().expect("open should succeed");
 
-        record_audit_at(&conn, "my-app", "development", "DATABASE_URL", AuditAction::Write, 100).unwrap();
-        record_audit_at(&conn, "my-app", "development", "DATABASE_URL", AuditAction::Read, 200).unwrap();
-        record_audit_at(&conn, "my-app", "development", "OLD_SECRET", AuditAction::Delete, 300).unwrap();
+        record_audit_at(
+            &conn,
+            "my-app",
+            "development",
+            "DATABASE_URL",
+            AuditAction::Write,
+            100,
+        )
+        .unwrap();
+        record_audit_at(
+            &conn,
+            "my-app",
+            "development",
+            "DATABASE_URL",
+            AuditAction::Read,
+            200,
+        )
+        .unwrap();
+        record_audit_at(
+            &conn,
+            "my-app",
+            "development",
+            "OLD_SECRET",
+            AuditAction::Delete,
+            300,
+        )
+        .unwrap();
 
         // Other project entries
-        record_audit_at(&conn, "other-project", "default", "SECRET", AuditAction::Write, 250).unwrap();
+        record_audit_at(
+            &conn,
+            "other-project",
+            "default",
+            "SECRET",
+            AuditAction::Write,
+            250,
+        )
+        .unwrap();
 
         let logs = get_audit_log(&conn, "my-app").expect("get_audit_log should succeed");
         assert_eq!(logs.len(), 3);
@@ -178,8 +214,14 @@ mod tests {
         assert_eq!("read".parse::<AuditAction>().unwrap(), AuditAction::Read);
         assert_eq!("WRITE".parse::<AuditAction>().unwrap(), AuditAction::Write);
         assert_eq!("write".parse::<AuditAction>().unwrap(), AuditAction::Write);
-        assert_eq!("DELETE".parse::<AuditAction>().unwrap(), AuditAction::Delete);
-        assert_eq!("delete".parse::<AuditAction>().unwrap(), AuditAction::Delete);
+        assert_eq!(
+            "DELETE".parse::<AuditAction>().unwrap(),
+            AuditAction::Delete
+        );
+        assert_eq!(
+            "delete".parse::<AuditAction>().unwrap(),
+            AuditAction::Delete
+        );
 
         assert!("UNKNOWN".parse::<AuditAction>().is_err());
     }

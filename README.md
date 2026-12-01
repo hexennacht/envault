@@ -148,6 +148,8 @@ The format uses standard shell assignment syntax with comment decorators.
 | `@type=string` | String | Value must be a non-empty string |
 | `@type=port` | Integer | Value must be an integer from 1 to 65535 |
 | `@type=url` | URL | Value must start with `http://` or `https://` |
+| `@type=jdbc` | JDBC URL | Value must match `jdbc:<subprotocol>:<subname>` |
+| `@type=mongodb` | MongoDB URI | Value must start with `mongodb://` or `mongodb+srv://` |
 | `@type=bool` | Boolean | Value must be `true` or `false` |
 | `@type=integer` | Integer | Value must be a valid integer |
 | `@type=enum(...)` | Choice | Value must match a comma-separated choice |
