@@ -211,11 +211,60 @@ def Laws.jdbc_accepts_only_jdbc(scheme):
       {==}
     case EJ.Jdbc{}:
       {==}
+    case EJ.MongoStd{}:
+      {==}
+    case EJ.MongoSrv{}:
+      {==}
     case EJ.Other{}:
       {==}
 
 def Laws.url_rejects_jdbc():
   {==}
+
+def Laws.mongodb_accepts_only_mongo_schemes(scheme):
+  match scheme:
+    case EJ.Http{}:
+      {==}
+    case EJ.Https{}:
+      {==}
+    case EJ.Jdbc{}:
+      {==}
+    case EJ.MongoStd{}:
+      {==}
+    case EJ.MongoSrv{}:
+      {==}
+    case EJ.Other{}:
+      {==}
+
+def Laws.url_and_jdbc_reject_mongodb():
+  {==}
+
+def Laws.mongodb_requires_host(is_srv, has_ws, srv_bad):
+  match is_srv:
+    case False{}:
+      {==}
+    case True{}:
+      {==}
+
+def Laws.mongodb_rejects_whitespace(is_srv, has_host, srv_bad):
+  match is_srv has_host:
+    case False{} False{}:
+      {==}
+    case False{} True{}:
+      {==}
+    case True{} False{}:
+      {==}
+    case True{} True{}:
+      {==}
+
+def Laws.mongodb_srv_rejects_port_or_multi(has_host, has_ws):
+  match has_host has_ws:
+    case False{} _:
+      {==}
+    case True{} True{}:
+      {==}
+    case True{} False{}:
+      {==}
 
 # --- L10 Proofs (Monoid Tree Folds) ---
 

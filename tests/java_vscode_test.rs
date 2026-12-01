@@ -286,3 +286,23 @@ fn test_vscode_init_scaffold_noninterference() {
         schema
     );
 }
+
+#[test]
+fn test_scan_spring_placeholders_mongodb_default_preserved() {
+    let temp = tempdir().unwrap();
+    let resources = temp.path().join("src").join("main").join("resources");
+    std::fs::create_dir_all(&resources).unwrap();
+    std::fs::write(
+        resources.join("application.properties"),
+        "spring.data.mongodb.uri=${SPRING_DATA_MONGODB_URI:mongodb://localhost:27017/mydb}\n",
+    )
+    .unwrap();
+
+    let found = scan_spring_placeholders(temp.path()).unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].name, "SPRING_DATA_MONGODB_URI");
+    assert_eq!(
+        found[0].default_value.as_deref(),
+        Some("mongodb://localhost:27017/mydb")
+    );
+}

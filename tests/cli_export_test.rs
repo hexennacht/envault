@@ -590,6 +590,10 @@ fn test_export_rejects_invalid_keys_and_values_before_touching_disk() {
         ("DOLLAR", "$FOO_${BAR}"),
         ("EQUALS", "a=b=c"),
         ("QUOTES", "a \"b\" 'c'"),
+        (
+            "SPRING_DATA_MONGODB_URI",
+            "mongodb+srv://user:p@ss$1@cluster0.example.mongodb.net/mydb?retryWrites=true&w=majority",
+        ),
     ] {
         let line = serialize_env_entry(k, v).unwrap();
         assert_eq!(
@@ -597,4 +601,49 @@ fn test_export_rejects_invalid_keys_and_values_before_touching_disk() {
             (k.to_string(), v.to_string())
         );
     }
+}
+
+#[test]
+fn test_export_validate_mongodb_uri_roundtrip() {
+    let temp = tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    init_git_repo(&repo);
+    std::fs::write(repo.join(".gitignore"), ".env.local\n").unwrap();
+
+    let schema_path = repo.join(".env.schema");
+    std::fs::write(
+        &schema_path,
+        "# @required @sensitive @type=mongodb\nSPRING_DATA_MONGODB_URI=\n",
+    )
+    .unwrap();
+
+    let out_path = repo.join(".env.local");
+    let db_path = temp.path().join("vault.db");
+    let uri = "mongodb+srv://app_user:s3cr3t@cluster0.example.mongodb.net/prod?retryWrites=true&w=majority";
+
+    let client = VaultClient::open(&db_path, "mongo-app", "default", "pass").unwrap();
+    client.set("SPRING_DATA_MONGODB_URI", uri).unwrap();
+
+    handle_export(
+        &db_path,
+        "mongo-app",
+        "default",
+        "pass",
+        ExportOptions {
+            format: ExportFormat::Env,
+            output: Some(&out_path),
+            schema: Some(&schema_path),
+            validate: true,
+            force: false,
+        },
+    )
+    .expect("valid @type=mongodb URI should export cleanly");
+
+    let exported = std::fs::read_to_string(&out_path).unwrap();
+    let line = exported.trim_end();
+    assert_eq!(
+        parse_env_line(line).unwrap(),
+        ("SPRING_DATA_MONGODB_URI".to_string(), uri.to_string())
+    );
 }

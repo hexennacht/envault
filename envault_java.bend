@@ -281,23 +281,35 @@ def resolve_env_value(vault_val: Maybe<&2, String>, default_val: Maybe<&2, Strin
     case None{}:
       default_val
 
-# --- 7. JDBC Schema Isolation ---
+# --- 7. JDBC & MongoDB Schema Isolation ---
 
 type SchemaKind is Data:
   SkString{}
   SkUrl{}
   SkJdbc{}
+  SkMongodb{}
   SkPort{}
 
 type UrlScheme is Data:
   Http{}
   Https{}
   Jdbc{}
+  MongoStd{}
+  MongoSrv{}
   Other{}
 
 def is_jdbc_scheme(s: UrlScheme) -> Bool:
   match s:
     case Jdbc{}:
+      True{}
+    case _:
+      False{}
+
+def is_mongo_scheme(s: UrlScheme) -> Bool:
+  match s:
+    case MongoStd{}:
+      True{}
+    case MongoSrv{}:
       True{}
     case _:
       False{}
@@ -314,10 +326,31 @@ def valid_url_scheme(kind: SchemaKind, scheme: UrlScheme) -> Bool:
       True{}
     case SkJdbc{} _:
       False{}
+    case SkMongodb{} MongoStd{}:
+      True{}
+    case SkMongodb{} MongoSrv{}:
+      True{}
+    case SkMongodb{} _:
+      False{}
     case SkString{} _:
       True{}
     case SkPort{} _:
       False{}
+
+# Structural MongoDB URI validation model:
+# requires non-empty host, zero whitespace, and for mongodb+srv:// no port or multi-host list.
+def is_valid_mongo_parts(is_srv: Bool, has_host: Bool, has_ws: Bool, srv_has_port_or_multi: Bool) -> Bool:
+  match is_srv has_host has_ws srv_has_port_or_multi:
+    case _ False{} _ _:
+      False{}
+    case _ True{} True{} _:
+      False{}
+    case True{} True{} False{} True{}:
+      False{}
+    case True{} True{} False{} False{}:
+      True{}
+    case False{} True{} False{} _:
+      True{}
 
 # --- 8. Parallel Monoid Trees (Bool, Ordered Error Lists, Ancestor Markers) ---
 

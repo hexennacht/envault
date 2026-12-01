@@ -172,6 +172,35 @@ law jdbc_accepts_only_jdbc:
 law url_rejects_jdbc:
   {EJ.valid_url_scheme(EJ.SkUrl{}, EJ.Jdbc{}) == False{} : Bool}
 
+law mongodb_accepts_only_mongo_schemes:
+  for scheme: EJ.UrlScheme
+  {EJ.valid_url_scheme(EJ.SkMongodb{}, scheme) == EJ.is_mongo_scheme(scheme) : Bool}
+
+law url_and_jdbc_reject_mongodb:
+  {(
+    EJ.valid_url_scheme(EJ.SkUrl{}, EJ.MongoStd{}),
+    EJ.valid_url_scheme(EJ.SkUrl{}, EJ.MongoSrv{}),
+    EJ.valid_url_scheme(EJ.SkJdbc{}, EJ.MongoStd{}),
+    EJ.valid_url_scheme(EJ.SkJdbc{}, EJ.MongoSrv{})
+  ) == (False{}, False{}, False{}, False{}) : Bool & Bool & Bool & Bool}
+
+law mongodb_requires_host:
+  for is_srv: Bool
+  for has_ws: Bool
+  for srv_bad: Bool
+  {EJ.is_valid_mongo_parts(is_srv, False{}, has_ws, srv_bad) == False{} : Bool}
+
+law mongodb_rejects_whitespace:
+  for is_srv: Bool
+  for has_host: Bool
+  for srv_bad: Bool
+  {EJ.is_valid_mongo_parts(is_srv, has_host, True{}, srv_bad) == False{} : Bool}
+
+law mongodb_srv_rejects_port_or_multi:
+  for has_host: Bool
+  for has_ws: Bool
+  {EJ.is_valid_mongo_parts(True{}, has_host, has_ws, True{}) == False{} : Bool}
+
 # --- L10: Parallel monoid folds preserve sequential order & semantics ---
 
 law parallel_checks_match_sequential:

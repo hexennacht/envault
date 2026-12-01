@@ -85,6 +85,75 @@ fn is_valid_jdbc_url(val: &str) -> bool {
     }
 }
 
+/// Returns true when `val` is a valid `mongodb://` or `mongodb+srv://` URI.
+///
+/// Mirrors `LAWS.bend` `L9` (`mongodb_accepts_only_mongo_schemes`, `mongodb_requires_host`,
+/// `mongodb_rejects_whitespace`, `mongodb_srv_rejects_port_or_multi`).
+fn is_valid_mongodb_uri(val: &str) -> bool {
+    if val.chars().any(char::is_whitespace) {
+        return false;
+    }
+
+    let (is_srv, rest) = if let Some(r) = val.strip_prefix("mongodb+srv://") {
+        (true, r)
+    } else if let Some(r) = val.strip_prefix("mongodb://") {
+        (false, r)
+    } else {
+        return false;
+    };
+
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() {
+        return false;
+    }
+
+    let hosts_part = match authority.rsplit_once('@') {
+        Some((user_info, hosts)) => {
+            if user_info.is_empty() {
+                return false;
+            }
+            hosts
+        }
+        None => authority,
+    };
+
+    if hosts_part.is_empty() {
+        return false;
+    }
+
+    if is_srv {
+        return !hosts_part.contains(',') && !hosts_part.contains(':');
+    }
+
+    for host_spec in hosts_part.split(',') {
+        if host_spec.is_empty() {
+            return false;
+        }
+        if let Some(after_bracket) = host_spec.strip_prefix('[') {
+            let Some((ipv6, suffix)) = after_bracket.split_once(']') else {
+                return false;
+            };
+            if ipv6.is_empty() {
+                return false;
+            }
+            if !suffix.is_empty() {
+                let Some(port_str) = suffix.strip_prefix(':') else {
+                    return false;
+                };
+                if !port_str.parse::<u16>().is_ok_and(|p| p >= 1) {
+                    return false;
+                }
+            }
+        } else if let Some((host, port_str)) = host_spec.split_once(':')
+            && (host.is_empty() || !port_str.parse::<u16>().is_ok_and(|p| p >= 1))
+        {
+            return false;
+        }
+    }
+
+    true
+}
+
 fn validate_type(
     key: &str,
     schema_type: &SchemaType,
@@ -130,6 +199,18 @@ fn validate_type(
                     rule: "jdbc".to_string(),
                     message: format!(
                         "expected JDBC URL of the form jdbc:<subprotocol>:<subname>, got \"{}\"",
+                        val
+                    ),
+                });
+            }
+        }
+        SchemaType::Mongodb => {
+            if !is_valid_mongodb_uri(val) {
+                errors.push(ValidationError {
+                    key: key.to_string(),
+                    rule: "mongodb".to_string(),
+                    message: format!(
+                        "expected MongoDB URI starting with mongodb:// or mongodb+srv://, got \"{}\"",
                         val
                     ),
                 });
@@ -603,5 +684,126 @@ mod tests {
 
         assert_eq!(errors[2].key, "LOG_LEVEL");
         assert_eq!(errors[2].rule, "enum");
+    }
+
+    // --- 1:1 Bend-law tests for @type=mongodb (LAWS.bend L9) ---
+
+    #[test]
+    fn mongodb_accepts_only_mongo_schemes() {
+        let entries = vec![make_entry("MONGO_URI", true, SchemaType::Mongodb)];
+
+        let valid_cases = [
+            "mongodb://localhost",
+            "mongodb://localhost:27017",
+            "mongodb://localhost:27017/mydb",
+            "mongodb://user:pass@localhost:27017/mydb?authSource=admin",
+            "mongodb://h1:27017,h2:27017/mydb?replicaSet=rs0",
+            "mongodb://[::1]:27017/mydb",
+            "mongodb+srv://cluster0.example.mongodb.net/mydb?retryWrites=true&w=majority",
+            "mongodb+srv://user:p%40ss@cluster0.example.mongodb.net/",
+        ];
+        for uri in valid_cases {
+            let mut secrets = HashMap::new();
+            secrets.insert("MONGO_URI".to_string(), uri.to_string());
+            assert!(
+                validate(&entries, &secrets).is_empty(),
+                "expected '{uri}' to pass @type=mongodb validation"
+            );
+        }
+
+        let wrong_schemes = [
+            "http://localhost:27017",
+            "https://cluster0.example.mongodb.net",
+            "jdbc:postgresql://localhost:5432/db",
+            "ftp://localhost/db",
+            "localhost:27017/mydb",
+        ];
+        for uri in wrong_schemes {
+            let mut secrets = HashMap::new();
+            secrets.insert("MONGO_URI".to_string(), uri.to_string());
+            let errors = validate(&entries, &secrets);
+            assert_eq!(errors.len(), 1, "expected '{uri}' to fail @type=mongodb");
+            assert_eq!(errors[0].rule, "mongodb");
+        }
+    }
+
+    #[test]
+    fn url_and_jdbc_reject_mongodb() {
+        let url_entries = vec![make_entry("U", true, SchemaType::Url)];
+        let jdbc_entries = vec![make_entry("J", true, SchemaType::Jdbc)];
+
+        for uri in [
+            "mongodb://localhost:27017/db",
+            "mongodb+srv://cluster0.example.mongodb.net/db",
+        ] {
+            let mut secrets = HashMap::new();
+            secrets.insert("U".to_string(), uri.to_string());
+            secrets.insert("J".to_string(), uri.to_string());
+
+            let url_errs = validate(&url_entries, &secrets);
+            assert_eq!(url_errs.len(), 1);
+            assert_eq!(url_errs[0].rule, "url");
+
+            let jdbc_errs = validate(&jdbc_entries, &secrets);
+            assert_eq!(jdbc_errs.len(), 1);
+            assert_eq!(jdbc_errs[0].rule, "jdbc");
+        }
+    }
+
+    #[test]
+    fn mongodb_requires_host() {
+        let entries = vec![make_entry("MONGO_URI", true, SchemaType::Mongodb)];
+        for bad in [
+            "mongodb://",
+            "mongodb+srv://",
+            "mongodb:///mydb",
+            "mongodb://?tls=true",
+            "mongodb://user:pass@/mydb",
+            "mongodb://@localhost:27017/mydb",
+            "mongodb://h1:27017,/mydb",
+            "mongodb://,h2:27017/mydb",
+        ] {
+            let mut secrets = HashMap::new();
+            secrets.insert("MONGO_URI".to_string(), bad.to_string());
+            let errs = validate(&entries, &secrets);
+            assert_eq!(errs.len(), 1, "expected '{bad}' to fail host check");
+            assert_eq!(errs[0].rule, "mongodb");
+        }
+    }
+
+    #[test]
+    fn mongodb_rejects_whitespace() {
+        let entries = vec![make_entry("MONGO_URI", true, SchemaType::Mongodb)];
+        for bad in [
+            "mongodb://localhost 27017/mydb",
+            "mongodb+srv://cluster0.example.mongodb.net/my db",
+            " mongodb://localhost:27017/mydb",
+            "mongodb://localhost:27017/mydb\n",
+        ] {
+            let mut secrets = HashMap::new();
+            secrets.insert("MONGO_URI".to_string(), bad.to_string());
+            let errs = validate(&entries, &secrets);
+            assert_eq!(errs.len(), 1, "expected '{bad}' to fail whitespace check");
+            assert_eq!(errs[0].rule, "mongodb");
+        }
+    }
+
+    #[test]
+    fn mongodb_srv_rejects_port_or_multi() {
+        let entries = vec![make_entry("MONGO_URI", true, SchemaType::Mongodb)];
+        for bad in [
+            "mongodb+srv://cluster0.example.mongodb.net:27017/mydb",
+            "mongodb+srv://h1.example.net,h2.example.net/mydb",
+            "mongodb://localhost:0/mydb",
+            "mongodb://localhost:99999/mydb",
+            "mongodb://[::1/mydb",
+            "mongodb://[]/mydb",
+        ] {
+            let mut secrets = HashMap::new();
+            secrets.insert("MONGO_URI".to_string(), bad.to_string());
+            let errs = validate(&entries, &secrets);
+            assert_eq!(errs.len(), 1, "expected '{bad}' to fail SRV/port check");
+            assert_eq!(errs[0].rule, "mongodb");
+        }
     }
 }

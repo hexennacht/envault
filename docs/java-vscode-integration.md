@@ -46,10 +46,10 @@ A default value uses the first colon as the separator. `${DB_URL:jdbc:postgresql
 
 ## 2. Schema & Spring Boot Placeholders
 
-Define expected secrets and JDBC connection strings in `.env.schema`:
+Define expected secrets, JDBC connection strings, and MongoDB URIs in `.env.schema`:
 
 ```properties
-# Primary database connection string
+# Primary SQL database connection string
 # @required
 # @type=jdbc
 SPRING_DATASOURCE_URL=
@@ -59,15 +59,20 @@ SPRING_DATASOURCE_URL=
 # @sensitive
 SPRING_DATASOURCE_PASSWORD=
 
+# MongoDB connection URI (supports mongodb:// and mongodb+srv://)
+# @type=mongodb @sensitive
+SPRING_DATA_MONGODB_URI=mongodb://localhost:27017/app
+
 # Optional Kafka brokers with local fallback
 KAFKA_BROKERS=localhost:9092
 ```
 
-Reference them in `src/main/resources/application.properties` or `application.yml` using `${UPPER_SNAKE_CASE}` placeholders (or rely on Spring Boot relaxed binding, where `SPRING_DATASOURCE_URL` overrides `spring.datasource.url`):
+Reference them in `src/main/resources/application.properties` or `application.yml` using `${UPPER_SNAKE_CASE}` placeholders (or rely on Spring Boot relaxed binding, where `SPRING_DATASOURCE_URL` overrides `spring.datasource.url` and `SPRING_DATA_MONGODB_URI` overrides `spring.data.mongodb.uri`):
 
 ```properties
 spring.datasource.url=${SPRING_DATASOURCE_URL}
 spring.datasource.password=${SPRING_DATASOURCE_PASSWORD}
+spring.data.mongodb.uri=${SPRING_DATA_MONGODB_URI:mongodb://localhost:27017/app}
 spring.kafka.bootstrap-servers=${KAFKA_BROKERS:localhost:9092}
 ```
 
@@ -76,6 +81,9 @@ spring:
   datasource:
     url: ${SPRING_DATASOURCE_URL}
     password: ${SPRING_DATASOURCE_PASSWORD}
+  data:
+    mongodb:
+      uri: ${SPRING_DATA_MONGODB_URI:mongodb://localhost:27017/app}
   kafka:
     bootstrap-servers: ${KAFKA_BROKERS:localhost:9092}
 ```

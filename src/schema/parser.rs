@@ -94,6 +94,7 @@ fn parse_type(type_str: &str) -> Result<SchemaType> {
         "port" => Ok(SchemaType::Port),
         "url" => Ok(SchemaType::Url),
         "jdbc" => Ok(SchemaType::Jdbc),
+        "mongodb" => Ok(SchemaType::Mongodb),
         "bool" => Ok(SchemaType::Bool),
         "integer" => Ok(SchemaType::Integer),
         s if s.starts_with("enum(") && s.ends_with(')') => {
@@ -447,6 +448,37 @@ mod tests {
         let content = "# @type=jdbc\nKEY=\n";
         let entries = parse_schema_str(content).unwrap();
         assert_eq!(entries[0].schema_type.as_str(), "jdbc");
+    }
+
+    #[test]
+    fn test_parse_mongodb_type() {
+        let content = r#"
+        # @required @type=mongodb
+        SPRING_DATA_MONGODB_URI=mongodb://localhost:27017/app
+
+        # @type=mongodb
+        ATLAS_URI=mongodb+srv://cluster0.example.mongodb.net/app?retryWrites=true&w=majority
+        "#;
+        let entries = parse_schema_str(content).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].key, "SPRING_DATA_MONGODB_URI");
+        assert!(entries[0].required);
+        assert_eq!(entries[0].schema_type, SchemaType::Mongodb);
+        assert_eq!(
+            entries[0].default_value,
+            Some("mongodb://localhost:27017/app".to_string())
+        );
+        assert_eq!(entries[1].key, "ATLAS_URI");
+        assert_eq!(entries[1].schema_type, SchemaType::Mongodb);
+        assert_eq!(
+            entries[1].default_value,
+            Some(
+                "mongodb+srv://cluster0.example.mongodb.net/app?retryWrites=true&w=majority"
+                    .to_string()
+            )
+        );
+        assert_eq!(SchemaType::Mongodb.as_str(), "mongodb");
+        assert_eq!(SchemaType::Mongodb.to_string(), "mongodb");
     }
 
     #[test]
